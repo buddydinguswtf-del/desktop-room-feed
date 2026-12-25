@@ -16,10 +16,11 @@ from datetime import datetime
 
 HERE = Path(__file__).resolve().parent
 CFG_FILE = HERE / "desktop_feed_config.json"
-DEFAULTS = {"bind": "auto", "port": 8898, "token": "CHANGE_ME",
+DEFAULTS = {"bind": "100.x.x.x", "port": 8898, "token": "CHANGE_ME",
             "fps": 10, "width": 1280, "jpeg_quality": 70,
             "remote_enabled": False,
-            "room_upstream": "http://100.x.x.x:8896", "room_token": ""}
+            "room_upstream": "http://100.x.x.x:8896", "room_token": "",
+            "audio_enabled": True, "audio_device": ""}
 cfg = dict(DEFAULTS)
 if CFG_FILE.exists():
     try: cfg.update(json.loads(CFG_FILE.read_text()))
@@ -28,6 +29,13 @@ if CFG_FILE.exists():
 state = {"jpeg": None, "time": None, "error": "starting", "frames": 0,
          "screen": None, "remote_enabled": bool(cfg["remote_enabled"])}
 lock = threading.Lock()
+try:
+    from audio_feed import AudioHub, start_capture
+    audio_hub = AudioHub("desktop")
+    if cfg.get("audio_enabled", True):
+        start_capture(audio_hub, "desktop", cfg.get("audio_device",""))
+except Exception as _e:
+    audio_hub = None
 user32 = ctypes.windll.user32 if os.name == "nt" else None
 
 def screen_size():
@@ -123,7 +131,7 @@ def do_input(d):
     return t
 
 def tailnet_ok(ip):
-    try: return ipaddress.ip_address(ip) in ipaddress.ip_network("100.x.x.x/10")
+    try: return ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10")
     except Exception: return False
 
 class H(BaseHTTPRequestHandler):
@@ -164,6 +172,48 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(chunk); self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
+    def proxy_room_ws(self, path):
+        """Raw-relay a WebSocket to room upstream, injecting room token."""
+        import socket as _s
+        from urllib.parse import urlparse as _up, quote as _q
+        base = _up(str(cfg.get("room_upstream", "")))
+        if not base.hostname:
+            return self.send_json(503, {"error": "room upstream not configured"})
+        try:
+            up = _s.create_connection((base.hostname, base.port or 80), timeout=10)
+        except Exception as e:
+            return self.send_json(502, {"error": f"room upstream: {e}"})
+        req = (f"GET {path}?token={_q(cfg.get('room_token',''))} HTTP/1.1\r\n"
+               f"Host: {base.hostname}:{base.port or 80}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {self.headers.get('Sec-WebSocket-Key','')}\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n")
+        up.sendall(req.encode())
+        # relay upstream handshake response verbatim
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = up.recv(4096)
+            if not chunk: break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            up.close()
+            return self.send_json(502, {"error": "room audio handshake failed"})
+        self.wfile.write(head + b"\r\n\r\n" + rest); self.wfile.flush()
+        self.connection.setblocking(False); up.setblocking(False)
+        import select as _sel
+        try:
+            while True:
+                r, _, _ = _sel.select([self.connection, up], [], [], 30)
+                if not r: break
+                for src in r:
+                    data = src.recv(65536)
+                    if not data: raise ConnectionResetError
+                    (up if src is self.connection else self.connection).sendall(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            up.close()
     def do_POST(self):
         if not tailnet_ok(self.client_address[0]):
             return self.send_json(403, {"error": "tailnet only"})
@@ -177,6 +227,11 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "bad json"})
         if u.path == "/room/settings":
             return self.proxy_room("/settings", q, "POST", json.dumps(d).encode())
+        if u.path in ("/audio/settings", "/desktop/audio/settings"):
+            if audio_hub is None: return self.send_json(503, {"error": "audio unavailable"})
+            return self.send_json(200, {"ok": True, "audio": audio_hub.set(d.get("muted"), d.get("volume"))})
+        if u.path == "/room/audio/settings":
+            return self.proxy_room("/audio/settings", q, "POST", json.dumps(d).encode())
         if u.path == "/remote":
             with lock: state["remote_enabled"] = bool(d.get("enabled"))
             return self.send_json(200, {"remote_enabled": state["remote_enabled"]})
@@ -198,6 +253,11 @@ class H(BaseHTTPRequestHandler):
                 "frames": state["frames"], "time": state["time"]})
         if not self.authed(q):
             return self.send_json(401, {"error": "bad token"})
+        if u.path in ("/audio.ws", "/desktop/audio.ws"):
+            if audio_hub is None: return self.send_json(503, {"error": "audio unavailable"})
+            return audio_hub.serve_ws(self)
+        if u.path == "/room/audio.ws":
+            return self.proxy_room_ws("/audio.ws")
         if u.path.startswith("/room/"):
             return self.proxy_room(u.path[5:], q)
         if u.path in ("/desktop/status",):
@@ -205,8 +265,10 @@ class H(BaseHTTPRequestHandler):
         else:
             u_path = u.path
         if u_path == "/status":
-            with lock: return self.send_json(200, {k: state[k] for k in
-                ("time", "error", "frames", "screen", "remote_enabled")})
+            with lock: out = {k: state[k] for k in
+                ("time", "error", "frames", "screen", "remote_enabled")}
+            out["audio"] = audio_hub.status() if audio_hub else None
+            return self.send_json(200, out)
         if u_path in ("/snapshot.jpg", "/desktop/snapshot.jpg"):
             with lock: jpg = state["jpeg"]
             if not jpg: return self.send_json(503, {"error": state["error"] or "no frame"})
@@ -232,45 +294,8 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_json(404, {"error": "not found"})
 
-
-def resolve_bind():
-    b=str(cfg.get("bind","auto")).strip()
-    if b and b.lower()!="auto":
-        return b
-    # Tailscale CLI first
-    try:
-        import subprocess
-        for exe in ("tailscale", r"C:\Program Files\Tailscale\tailscale.exe"):
-            try:
-                out=""
-                for _a in (["ip","-4"],["ip","--4"],["ip"]):
-                    try:
-                        out=subprocess.check_output([exe]+_a,text=True,timeout=5,stderr=subprocess.DEVNULL); break
-                    except Exception:
-                        continue
-                out=out.strip().splitlines()
-                for line in out:
-                    ip=line.strip()
-                    if ipaddress.ip_address(ip) in ipaddress.ip_network("100.x.x.x/10"):
-                        return ip
-            except Exception:
-                pass
-    except Exception:
-        pass
-    # Interface scan fallback
-    try:
-        import socket
-        for info in socket.getaddrinfo(socket.gethostname(),None,socket.AF_INET):
-            ip=info[4][0]
-            if ipaddress.ip_address(ip) in ipaddress.ip_network("100.x.x.x/10"):
-                return ip
-    except Exception:
-        pass
-    raise SystemExit("No Tailscale IPv4 (100.x.x.x/10) found. Install/sign in to Tailscale, connect, then retry. Or set bind in desktop_feed_config.json.")
-
 if __name__ == "__main__":
     threading.Thread(target=capture_loop, daemon=True).start()
-    bind=resolve_bind(); cfg["bind"]=bind
-    srv = ThreadingHTTPServer((bind, cfg["port"]), H)
-    print(f"desktop feed http://{bind}:{cfg['port']}/stream.mjpg", flush=True)
+    srv = ThreadingHTTPServer((cfg["bind"], cfg["port"]), H)
+    print(f"desktop feed http://{cfg['bind']}:{cfg['port']}/stream.mjpg", flush=True)
     srv.serve_forever()

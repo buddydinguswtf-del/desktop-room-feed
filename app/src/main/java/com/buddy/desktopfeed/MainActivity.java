@@ -3,10 +3,14 @@ import android.app.Activity; import android.content.*;
 import android.graphics.*; import android.net.Uri; import android.os.*;
 import android.provider.MediaStore; import android.view.*; import android.widget.*;
 import java.io.*; import java.net.*; import java.util.*;
+import android.media.*;
+import android.util.Base64;
 public class MainActivity extends Activity {
   ImageView img; TextView status; EditText server, token, typeBox;
   Button startBtn, deskBtn, roomBtn; Switch remoteSw, notifySw; SeekBar sensBar; EditText cooldownBox; TextView sensLbl; String feed="desktop"; LinearLayout remoteBar;
   volatile boolean running=false; Thread th; Bitmap last;
+  Switch soundSw; Button muteBtn; SeekBar volBar; volatile boolean soundOn=false, muted=false;
+  volatile float volume=1f; Thread audioTh; volatile Socket audioSock;
   String DEF_SERVER="http://100.x.x.x:8898";
   String DEF_TOKEN="CHANGE_ME";
   protected void onCreate(Bundle b){ super.onCreate(b);
@@ -59,14 +63,26 @@ public class MainActivity extends Activity {
     alertBar.addView(notifySw); alertBar.addView(sensLbl);
     alertBar.addView(sensBar,new LinearLayout.LayoutParams(0,-2,1));
     alertBar.addView(cooldownBox); alertBar.addView(applyBtn);
-    root.addView(bar); root.addView(remoteBar); root.addView(alertBar); root.addView(status);
+    LinearLayout audioBar=new LinearLayout(this); audioBar.setOrientation(LinearLayout.HORIZONTAL);
+    soundSw=new Switch(this); soundSw.setText("Sound"); soundSw.setTextColor(Color.WHITE);
+    muteBtn=new Button(this); muteBtn.setText("Mute");
+    TextView volLbl=new TextView(this); volLbl.setText(" Vol "); volLbl.setTextColor(Color.WHITE);
+    volBar=new SeekBar(this); volBar.setMax(200); volBar.setProgress(100);
+    audioBar.addView(soundSw); audioBar.addView(muteBtn); audioBar.addView(volLbl);
+    audioBar.addView(volBar,new LinearLayout.LayoutParams(0,-2,1));
+    soundSw.setOnCheckedChangeListener((v,on)->{ soundOn=on; if(on) startAudio(); else stopAudio(); });
+    muteBtn.setOnClickListener(v->{ muted=!muted; muteBtn.setText(muted?"Unmute":"Mute"); });
+    volBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+      public void onProgressChanged(SeekBar b,int v,boolean u){ volume=v/100f; }
+      public void onStartTrackingTouch(SeekBar b){} public void onStopTrackingTouch(SeekBar b){} });
+    root.addView(bar); root.addView(remoteBar); root.addView(alertBar); root.addView(audioBar); root.addView(status);
     notifySw.setChecked(ap.getBoolean("notify",false));
     applyBtn.setOnClickListener(v->applyAlerts());
     notifySw.setOnCheckedChangeListener((v,on)->{ if(on) applyAlerts(); else stopAlerts(); });
     root.addView(img,new LinearLayout.LayoutParams(-1,0,1));
     setContentView(root);
-    deskBtn.setOnClickListener(v->{feed="desktop";status.setText("Desktop feed");if(running){stop();start();}});
-    roomBtn.setOnClickListener(v->{feed="room";status.setText("Room feed");if(running){stop();start();}});
+    deskBtn.setOnClickListener(v->{feed="desktop";status.setText("Desktop feed");if(running){stop();start();} if(soundOn){stopAudio();startAudio();}});
+    roomBtn.setOnClickListener(v->{feed="room";status.setText("Room feed");if(running){stop();start();} if(soundOn){stopAudio();startAudio();}});
     startBtn.setOnClickListener(v->{ if(running) stop(); else start(); });
     snap.setOnClickListener(v->saveSnap());
     remoteSw.setOnCheckedChangeListener((v,on)->{
@@ -179,5 +195,51 @@ public class MainActivity extends Activity {
       last.compress(Bitmap.CompressFormat.JPEG,92,o); o.close();
       status.setText("Saved to Pictures/DesktopFeed");
     }catch(Exception e){ status.setText("Save failed: "+e.getMessage()); } }
-  protected void onDestroy(){ running=false; super.onDestroy(); }
+  protected void onDestroy(){ running=false; soundOn=false; stopAudio(); super.onDestroy(); }
+  void stopAudio(){ try{ if(audioSock!=null) audioSock.close(); }catch(Exception e){} audioSock=null; }
+  void startAudio(){ final String f=feed; audioTh=new Thread(()->audioLoop(f)); audioTh.start(); }
+  void audioLoop(String f){
+    AudioTrack track=null;
+    try{
+      URI uri=new URI(base()); String host=uri.getHost(); int port=uri.getPort()>0?uri.getPort():80;
+      Socket sock=new Socket(); audioSock=sock;
+      sock.connect(new InetSocketAddress(host,port),8000); sock.setTcpNoDelay(true);
+      OutputStream out=sock.getOutputStream(); InputStream in=new BufferedInputStream(sock.getInputStream());
+      String key=Base64.encodeToString(new byte[16],Base64.NO_WRAP);
+      String req="GET /"+f+"/audio.ws?token="+URLEncoder.encode(token.getText().toString().trim(),"UTF-8")
+        +" HTTP/1.1\r\nHost: "+host+":"+port+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        +"Sec-WebSocket-Key: "+key+"\r\nSec-WebSocket-Version: 13\r\n\r\n";
+      out.write(req.getBytes("UTF-8")); out.flush();
+      StringBuilder head=new StringBuilder(); int c; String hs="";
+      while(!hs.endsWith("\r\n\r\n") && (c=in.read())!=-1){ head.append((char)c); hs=head.toString(); }
+      if(!hs.contains("101")) throw new IOException("audio handshake: "+hs.split("\r\n")[0]);
+      int min=AudioTrack.getMinBufferSize(16000,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT);
+      track=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        .setAudioFormat(new AudioFormat.Builder().setSampleRate(16000)
+          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+        .setBufferSizeInBytes(Math.max(min,12800)).setTransferMode(AudioTrack.MODE_STREAM).build();
+      track.play();
+      runOnUiThread(()->status.setText(f+" sound ON"));
+      byte[] hdr=new byte[2];
+      while(soundOn){
+        if(!readFully(in,hdr,2)) break;
+        int op=hdr[0]&0x0F; long n=hdr[1]&0x7F;
+        if(n==126){ byte[] e=new byte[2]; if(!readFully(in,e,2))break; n=((e[0]&0xFF)<<8)|(e[1]&0xFF); }
+        else if(n==127){ byte[] e=new byte[8]; if(!readFully(in,e,8))break; n=0; for(byte x:e)n=(n<<8)|(x&0xFF); }
+        byte[] data=new byte[(int)n]; if(!readFully(in,data,(int)n)) break;
+        if(op==8) break;
+        if(op==2 && !muted){
+          if(volume!=1f){ for(int i=0;i+1<data.length;i+=2){
+            int v=(short)((data[i]&0xFF)|((data[i+1]&0xFF)<<8));
+            v=Math.max(-32768,Math.min(32767,(int)(v*volume)));
+            data[i]=(byte)v; data[i+1]=(byte)(v>>8); } }
+          track.write(data,0,data.length);
+        }
+      }
+    }catch(Exception e){ if(soundOn) runOnUiThread(()->status.setText("Sound error: "+e.getMessage())); }
+    finally{ try{ if(track!=null){track.stop();track.release();} }catch(Exception e){} stopAudio(); }
+  }
+  boolean readFully(InputStream in,byte[] b,int n) throws IOException{
+    int got=0; while(got<n){ int r=in.read(b,got,n-got); if(r==-1) return false; got+=r; } return true; }
 }
