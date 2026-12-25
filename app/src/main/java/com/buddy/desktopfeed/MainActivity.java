@@ -6,7 +6,7 @@ import java.io.*; import java.net.*; import java.util.*;
 import android.media.*;
 import android.util.Base64;
 public class MainActivity extends Activity {
-  ImageView img; TextView status; EditText server, token, typeBox;
+  ZoomView img; TextView status; EditText server, token, typeBox;
   Button startBtn, deskBtn, roomBtn; Switch remoteSw, notifySw; SeekBar sensBar; EditText cooldownBox; TextView sensLbl; String feed="desktop"; LinearLayout remoteBar;
   volatile boolean running=false; Thread th; Bitmap last;
   Switch soundSw; Button muteBtn; SeekBar volBar; volatile boolean soundOn=false, muted=false;
@@ -44,7 +44,13 @@ public class MainActivity extends Activity {
     remoteBar.addView(typeBox,new LinearLayout.LayoutParams(0,-2,1));
     remoteBar.addView(send); remoteBar.addView(enter); remoteBar.addView(esc);
     remoteBar.addView(bksp); remoteBar.addView(rclick);
-    img=new ImageView(this); img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    img=new ZoomView(this);
+    Button zin=new Button(this); zin.setText("+"); Button zout=new Button(this); zout.setText("-");
+    Button zreset=new Button(this); zreset.setText("1x");
+    zin.setOnClickListener(v->{img.zoomBy(1.4f);status.setText("Zoom "+String.format(Locale.US,"%.1f",img.getZoom())+"x - drag to pan, double-tap resets");});
+    zout.setOnClickListener(v->{img.zoomBy(1/1.4f);status.setText("Zoom "+String.format(Locale.US,"%.1f",img.getZoom())+"x");});
+    zreset.setOnClickListener(v->{img.resetZoom();status.setText("Zoom reset 1x");});
+    bar.addView(zin); bar.addView(zout); bar.addView(zreset);
     img.setBackgroundColor(Color.DKGRAY);
     LinearLayout alertBar=new LinearLayout(this); alertBar.setOrientation(LinearLayout.HORIZONTAL);
     notifySw=new Switch(this); notifySw.setText("Alerts"); notifySw.setTextColor(Color.WHITE);
@@ -81,8 +87,8 @@ public class MainActivity extends Activity {
     notifySw.setOnCheckedChangeListener((v,on)->{ if(on) applyAlerts(); else stopAlerts(); });
     root.addView(img,new LinearLayout.LayoutParams(-1,0,1));
     setContentView(root);
-    deskBtn.setOnClickListener(v->{feed="desktop";status.setText("Desktop feed");if(running){stop();start();} if(soundOn){stopAudio();startAudio();}});
-    roomBtn.setOnClickListener(v->{feed="room";status.setText("Room feed");if(running){stop();start();} if(soundOn){stopAudio();startAudio();}});
+    deskBtn.setOnClickListener(v->{img.resetZoom();feed="desktop";status.setText("Desktop feed");if(running){stop();start();} if(soundOn){stopAudio();startAudio();}});
+    roomBtn.setOnClickListener(v->{img.resetZoom();feed="room";status.setText("Room feed");if(running){stop();start();} if(soundOn){stopAudio();startAudio();}});
     startBtn.setOnClickListener(v->{ if(running) stop(); else start(); });
     snap.setOnClickListener(v->saveSnap());
     remoteSw.setOnCheckedChangeListener((v,on)->{
@@ -92,18 +98,11 @@ public class MainActivity extends Activity {
     final boolean[] rightMode={false};
     rclick.setOnClickListener(v->{ rightMode[0]=!rightMode[0];
       rclick.setText(rightMode[0]?"Right-click ON":"Right-click mode"); });
-    img.setOnTouchListener((v,e)->{
-      if(!remoteSw.isChecked()||last==null) return false;
-      if(e.getAction()!=MotionEvent.ACTION_DOWN) return true;
-      float vw=v.getWidth(), vh=v.getHeight();
-      float scale=Math.min(vw/last.getWidth(), vh/last.getHeight());
-      float dw=last.getWidth()*scale, dh=last.getHeight()*scale;
-      float x=(e.getX()-(vw-dw)/2)/dw, y=(e.getY()-(vh-dh)/2)/dh;
-      if(x<0||x>1||y<0||y>1) return true;
+    img.setTapListener((fx,fy)->{
+      if(!remoteSw.isChecked()||last==null||img.getZoom()>1.01f) return;
       post("/input",String.format(Locale.US,
         "{\"type\":\"click\",\"x\":%.4f,\"y\":%.4f,\"button\":\"%s\"}",
-        x,y,rightMode[0]?"right":"left"),null);
-      return true; });
+        fx,fy,rightMode[0]?"right":"left"),null); });
     send.setOnClickListener(v->{ String t=typeBox.getText().toString();
       post("/input","{\"type\":\"text\",\"text\":\""+jsonEsc(t)+"\"}",null);
       typeBox.setText(""); });
